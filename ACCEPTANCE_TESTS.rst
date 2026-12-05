@@ -82,8 +82,8 @@ General
 * [x] Failed downloads of any object cleans up temporary file
 * [x] Provide a transfer size for any download in lieu of using HeadObject
 * [ ] Ctrl-C of any download does not hang and the wait time is ``avg(transfer_time_iter_chunk) * some_margin``
-* [ ] Download nonmultipart object as nonseekable binary stream
-* [ ] Download multipart object as nonseekable binary stream
+* [x] Download nonmultipart object as nonseekable binary stream
+* [x] Download multipart object as nonseekable binary stream
 
 
 Region

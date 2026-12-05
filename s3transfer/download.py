@@ -214,6 +214,11 @@ class DownloadNonSeekableOutputManager(DownloadOutputManager):
             defer_queue = DeferQueue()
         self._defer_queue = defer_queue
         self._io_submit_lock = threading.Lock()
+        # Progress callbacks are invoked only after bytes have been
+        # successfully written to the forward-only stream. They are registered
+        # by the submission task once the transfer's subscriber callbacks have
+        # been gathered.
+        self._progress_callbacks = []
 
     @classmethod
     def is_compatible(cls, download_target, osutil):
@@ -230,17 +235,66 @@ class DownloadNonSeekableOutputManager(DownloadOutputManager):
             transfer_coordinator=self._transfer_coordinator
         )
 
+    def set_progress_callbacks(self, progress_callbacks):
+        """Register callbacks to invoke after successful stream writes.
+
+        For non-seekable outputs progress is tied to the actual writes to the
+        forward-only stream rather than to bytes read from the network, so
+        retries never produce negative progress rewinds or double counts.
+        """
+        self._progress_callbacks = list(progress_callbacks)
+
+    def validate_version_requirements(self, transfer_future):
+        """Ensure the object version can be pinned across GET retries.
+
+        A forward-only stream cannot seek back over bytes that a retried GET
+        may deliver again. Retry deduplication therefore relies on every GET
+        being served from the same object version, which is guaranteed either
+        by an explicit ``VersionId`` in ``extra_args`` or by an ETag obtained
+        from HeadObject (sent as ``IfMatch`` on every GET). When neither is
+        available the download is rejected before any byte is written.
+        """
+        call_args = transfer_future.meta.call_args
+        extra_args = call_args.extra_args or {}
+        if (
+            not extra_args.get('VersionId')
+            and transfer_future.meta.etag is None
+        ):
+            raise S3DownloadFailedError(
+                'Cannot download to a non-seekable stream without a pinned '
+                'object version: provide VersionId in extra_args or ensure '
+                'that HeadObject returns an ETag so that IfMatch can be sent '
+                'with every GetObject request.'
+            )
+
+    def build_get_extra_args(self, transfer_future, range_parameter=None):
+        """Build the extra args for a GetObject request to this stream.
+
+        The caller's ``extra_args`` (including any ``VersionId``) are always
+        forwarded, and the ETag from HeadObject is injected as ``IfMatch`` so
+        that every attempt, including retries, is pinned to the same version.
+        """
+        call_args = transfer_future.meta.call_args
+        extra_args = dict(call_args.extra_args or {})
+        if range_parameter is not None:
+            extra_args['Range'] = range_parameter
+        etag = transfer_future.meta.etag
+        if etag is not None:
+            extra_args['IfMatch'] = etag
+        return extra_args
+
     def queue_file_io_task(self, fileobj, data, offset):
         with self._io_submit_lock:
             writes = self._defer_queue.request_writes(offset, data)
             for write in writes:
-                data = write['data']
+                write_data = write['data']
+                write_offset = write['offset']
                 logger.debug(
                     "Queueing IO offset %s for fileobj: %s",
-                    write['offset'],
+                    write_offset,
                     fileobj,
                 )
-                super().queue_file_io_task(fileobj, data, offset)
+                super().queue_file_io_task(fileobj, write_data, write_offset)
 
     def get_io_write_task(self, fileobj, data, offset):
         return IOStreamingWriteTask(
@@ -248,6 +302,7 @@ class DownloadNonSeekableOutputManager(DownloadOutputManager):
             main_kwargs={
                 'fileobj': fileobj,
                 'data': data,
+                'progress_callbacks': self._progress_callbacks,
             },
         )
 
@@ -370,6 +425,17 @@ class DownloadSubmissionTask(SubmissionTask):
             transfer_future, osutil
         )(osutil, self._transfer_coordinator, io_executor)
 
+        if isinstance(
+            download_output_manager, DownloadNonSeekableOutputManager
+        ):
+            # Forward-only streams need a pinned object version so that
+            # retried GETs can be safely deduplicated against bytes already
+            # written to the stream. Raise before any request is submitted
+            # and before the stream is touched.
+            download_output_manager.validate_version_requirements(
+                transfer_future
+            )
+
         # If it is greater than threshold do a ranged download, otherwise
         # do a regular GetObject download.
         if transfer_future.meta.size < config.multipart_threshold:
@@ -423,24 +489,58 @@ class DownloadSubmissionTask(SubmissionTask):
         # Get the final io task to run once the download is complete.
         final_task = download_output_manager.get_final_io_task()
 
+        if isinstance(
+            download_output_manager, DownloadNonSeekableOutputManager
+        ):
+            # A forward-only stream cannot seek over bytes that a retried
+            # GET may send again. Route chunks through the output manager's
+            # defer queue, which releases writes in object order and drops
+            # prefixes already written on a retry. Progress is reported by
+            # the streaming write tasks after successful writes, so the Get
+            # Object task itself must not report read progress or rewind it.
+            download_output_manager.set_progress_callbacks(progress_callbacks)
+            task_callbacks = []
+            extra_args = download_output_manager.build_get_extra_args(
+                transfer_future
+            )
+            # Submit the final task to the single-threaded IO executor after
+            # all write tasks so it serves as a barrier: the transfer future
+            # only completes once every queued stream write has finished.
+            done_callbacks = [
+                FunctionContainer(
+                    self._transfer_coordinator.submit,
+                    io_executor,
+                    final_task,
+                )
+            ]
+            task_cls = GetObjectTask
+        else:
+            # Filenames and seekable file objects keep the original immediate
+            # write path (seek + write) with read-driven progress and retry
+            # rewinds.
+            task_callbacks = progress_callbacks
+            extra_args = call_args.extra_args
+            done_callbacks = [final_task]
+            task_cls = ImmediatelyWriteIOGetObjectTask
+
         # Submit the task to download the object.
         self._transfer_coordinator.submit(
             request_executor,
-            ImmediatelyWriteIOGetObjectTask(
+            task_cls(
                 transfer_coordinator=self._transfer_coordinator,
                 main_kwargs={
                     'client': client,
                     'bucket': call_args.bucket,
                     'key': call_args.key,
                     'fileobj': fileobj,
-                    'extra_args': call_args.extra_args,
-                    'callbacks': progress_callbacks,
+                    'extra_args': extra_args,
+                    'callbacks': task_callbacks,
                     'max_attempts': config.num_download_attempts,
                     'download_output_manager': download_output_manager,
                     'io_chunksize': config.io_chunksize,
                     'bandwidth_limiter': bandwidth_limiter,
                 },
-                done_callbacks=[final_task],
+                done_callbacks=done_callbacks,
             ),
             tag=get_object_tag,
         )
@@ -467,6 +567,17 @@ class DownloadSubmissionTask(SubmissionTask):
             transfer_future
         )
 
+        is_nonseekable = isinstance(
+            download_output_manager, DownloadNonSeekableOutputManager
+        )
+        if is_nonseekable:
+            # Progress is reported by the ordered streaming write tasks once
+            # bytes have actually been written to the forward-only stream.
+            download_output_manager.set_progress_callbacks(progress_callbacks)
+            task_progress_callbacks = []
+        else:
+            task_progress_callbacks = progress_callbacks
+
         # Determine the number of parts
         part_size = config.multipart_chunksize
         num_parts = calculate_num_parts(transfer_future.meta.size, part_size)
@@ -487,13 +598,21 @@ class DownloadSubmissionTask(SubmissionTask):
                 part_size, i, num_parts
             )
 
-            # Inject extra parameters to be passed in as extra args
-            extra_args = {
-                'Range': range_parameter,
-            }
-            if transfer_future.meta.etag is not None:
-                extra_args['IfMatch'] = transfer_future.meta.etag
-            extra_args.update(call_args.extra_args)
+            if is_nonseekable:
+                # The manager guarantees VersionId is forwarded and that the
+                # HeadObject ETag is sent as IfMatch on every part request
+                # (and on every retry of that task).
+                extra_args = download_output_manager.build_get_extra_args(
+                    transfer_future, range_parameter=range_parameter
+                )
+            else:
+                # Inject extra parameters to be passed in as extra args
+                extra_args = {
+                    'Range': range_parameter,
+                }
+                if transfer_future.meta.etag is not None:
+                    extra_args['IfMatch'] = transfer_future.meta.etag
+                extra_args.update(call_args.extra_args)
             finalize_download_invoker.increment()
             # Submit the ranged downloads
             self._transfer_coordinator.submit(
@@ -506,7 +625,7 @@ class DownloadSubmissionTask(SubmissionTask):
                         'key': call_args.key,
                         'fileobj': fileobj,
                         'extra_args': extra_args,
-                        'callbacks': progress_callbacks,
+                        'callbacks': task_progress_callbacks,
                         'max_attempts': config.num_download_attempts,
                         'start_index': i * part_size,
                         'download_output_manager': download_output_manager,
@@ -664,17 +783,22 @@ class IOWriteTask(Task):
 class IOStreamingWriteTask(Task):
     """Task for writing data to a non-seekable stream."""
 
-    def _main(self, fileobj, data):
+    def _main(self, fileobj, data, progress_callbacks=None):
         """Write data to a fileobj.
 
         Data will be written directly to the fileobj without
-        any prior seeking.
+        any prior seeking. Progress callbacks are invoked only after the
+        write has succeeded and report the number of bytes written.
 
         :param fileobj: The fileobj to write content to
         :param data: The data to write
+        :param progress_callbacks: Optional list of progress callbacks to
+            invoke with the number of bytes successfully written
 
         """
         fileobj.write(data)
+        if progress_callbacks:
+            invoke_progress_callbacks(progress_callbacks, len(data))
 
 
 class IORenameFileTask(Task):

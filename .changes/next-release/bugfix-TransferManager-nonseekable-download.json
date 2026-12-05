@@ -1,0 +1,7 @@
+[
+  {
+    "category": "``TransferManager``",
+    "description": "Fix downloads to non-seekable binary streams so retried single and ranged GETs write every object byte exactly once in order, report progress only for successfully written bytes without negative rewinds or double counts, send the HeadObject ETag as IfMatch on every GetObject request including retries, forward VersionId from extra_args to every request, and fail with S3DownloadFailedError when the object version cannot be pinned (no VersionId and no ETag).",
+    "type": "bugfix"
+  }
+]
