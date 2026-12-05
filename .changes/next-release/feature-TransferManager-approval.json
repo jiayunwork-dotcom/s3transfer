@@ -1,0 +1,5 @@
+{
+  "type": "feature",
+  "category": "TransferManager",
+  "description": "Add a keyword-only ``approve`` callback to ``TransferManager.upload`` that is consulted once with the bucket, key, size and SHA-256 of the body and gates PutObject/CompleteMultipartUpload"
+}

@@ -23,6 +23,19 @@ class S3UploadFailedError(Exception):
     pass
 
 
+class UploadRejectedError(Exception):
+    """Raised when an upload's approve callback rejects the transfer
+
+    This is raised by ``TransferFuture.result()`` when the ``approve``
+    callback passed to ``TransferManager.upload()`` either returns a value
+    other than ``True`` or raises an exception while being consulted. When
+    the callback itself raised an exception, that exception is available
+    on the ``__cause__`` of this error.
+    """
+
+    pass
+
+
 class S3DownloadFailedError(Exception):
     pass
 

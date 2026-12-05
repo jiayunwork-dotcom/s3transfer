@@ -303,13 +303,23 @@ class TransferManager:
     def config(self):
         return self._config
 
-    def upload(self, fileobj, bucket, key, extra_args=None, subscribers=None):
+    def upload(
+        self,
+        fileobj,
+        bucket,
+        key,
+        extra_args=None,
+        subscribers=None,
+        *,
+        approve=None,
+    ):
         """Uploads a file to S3
 
         :type fileobj: str or seekable file-like object
         :param fileobj: The name of a file to upload or a seekable file-like
             object to upload. It is recommended to use a filename because
-            file-like objects may result in higher memory usage.
+            file-like objects may result in higher memory usage. Non-seekable
+            file-like objects are supported as well.
 
         :type bucket: str
         :param bucket: The name of the bucket to upload to
@@ -326,6 +336,30 @@ class TransferManager:
             order provided based on the event emit during the process of
             the transfer request.
 
+        :type approve: callable
+        :param approve: An optional keyword-only approval callback invoked
+            exactly once per upload as
+            ``approve(bucket, key, size, sha256)`` where ``size`` is the
+            number of bytes in the object body and ``sha256`` is the
+            lowercase hexadecimal SHA-256 digest of the body. The object is
+            only committed (PutObject or CompleteMultipartUpload) if the
+            callback returns ``True``; any other value, or an exception,
+            causes ``future.result()`` to raise
+            :class:`s3transfer.exceptions.UploadRejectedError`. If omitted or
+            ``None``, the upload proceeds without approval.
+
+        Passing an approval callback when uploading::
+
+            def approve(bucket, key, size, sha256):
+                # Return True to allow the object to be committed, any other
+                # value (or raising) rejects the upload.
+                return size <= MAX_ALLOWED_BYTES
+
+            future = transfer_manager.upload(
+                fileobj, bucket, key, approve=approve
+            )
+            future.result()
+
         :rtype: s3transfer.futures.TransferFuture
         :returns: Transfer future representing the upload
         """
@@ -333,6 +367,11 @@ class TransferManager:
         extra_args = extra_args.copy() if extra_args else {}
         if subscribers is None:
             subscribers = []
+        if approve is not None and not callable(approve):
+            raise TypeError(
+                'approve must be a callable accepting '
+                '(bucket, key, size, sha256), or None to skip approval.'
+            )
         self._validate_all_known_args(extra_args, self.ALLOWED_UPLOAD_ARGS)
         self._validate_if_bucket_supported(bucket)
         self._add_operation_defaults(extra_args)
@@ -342,6 +381,7 @@ class TransferManager:
             key=key,
             extra_args=extra_args,
             subscribers=subscribers,
+            approve=approve,
         )
         extra_main_kwargs = {}
         if self._bandwidth_limiter:

@@ -337,13 +337,17 @@ class SubmissionTask(Task):
 class CreateMultipartUploadTask(Task):
     """Task to initiate a multipart upload"""
 
-    def _main(self, client, bucket, key, extra_args):
+    def _main(self, client, bucket, key, extra_args, abort_cleanup=None):
         """
         :param client: The client to use when calling CreateMultipartUpload
         :param bucket: The name of the bucket to upload to
         :param key: The name of the key to upload to
         :param extra_args: A dictionary of any extra arguments that may be
             used in the initialization.
+        :param abort_cleanup: Optional callable taking the upload id that is
+            registered as a failure cleanup instead of the default direct
+            client AbortMultipartUpload. Approval-gated uploads use this to
+            make the abort idempotent with their explicit abort.
 
         :returns: The upload id of the multipart upload
         """
@@ -354,12 +358,17 @@ class CreateMultipartUploadTask(Task):
         upload_id = response['UploadId']
 
         # Add a cleanup if the multipart upload fails at any point.
-        self._transfer_coordinator.add_failure_cleanup(
-            client.abort_multipart_upload,
-            Bucket=bucket,
-            Key=key,
-            UploadId=upload_id,
-        )
+        if abort_cleanup is not None:
+            self._transfer_coordinator.add_failure_cleanup(
+                abort_cleanup, upload_id
+            )
+        else:
+            self._transfer_coordinator.add_failure_cleanup(
+                client.abort_multipart_upload,
+                Bucket=bucket,
+                Key=key,
+                UploadId=upload_id,
+            )
         return upload_id
 
 

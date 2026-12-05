@@ -13,6 +13,11 @@
 import math
 from io import BytesIO
 
+from s3transfer.approval import (
+    ApprovalDecision,
+    ApprovalGate,
+    MultipartAbortGuard,
+)
 from s3transfer.compat import readable, seekable
 from s3transfer.constants import FULL_OBJECT_CHECKSUM_ARGS
 from s3transfer.futures import IN_MEMORY_UPLOAD_TAG
@@ -587,6 +592,19 @@ class UploadSubmissionTask(SubmissionTask):
         :param transfer_future: The transfer future associated with the
             transfer request that tasks are being submitted for
         """
+        approve = getattr(transfer_future.meta.call_args, 'approve', None)
+        if approve is not None:
+            self._submit_approved_upload(
+                client,
+                config,
+                osutil,
+                request_executor,
+                transfer_future,
+                bandwidth_limiter,
+                approve,
+            )
+            return
+
         upload_input_manager = self._get_upload_input_manager_cls(
             transfer_future
         )(osutil, self._transfer_coordinator, bandwidth_limiter)
@@ -616,6 +634,258 @@ class UploadSubmissionTask(SubmissionTask):
                 transfer_future,
                 upload_input_manager,
             )
+
+    def _submit_approved_upload(
+        self,
+        client,
+        config,
+        osutil,
+        request_executor,
+        transfer_future,
+        bandwidth_limiter,
+        approve,
+    ):
+        # Snapshot the body and compute its size and SHA-256.  The snapshot
+        # replaces the original source so every committed byte is part of the
+        # approved body even if the source is mutated while approval is
+        # pending.
+        gate = ApprovalGate(osutil, self._transfer_coordinator)
+        bucket, key, size, sha256 = gate.prepare(transfer_future)
+
+        # The snapshot is a seekable file-like object, so the seekable input
+        # manager is used regardless of the original source type.
+        upload_input_manager = UploadSeekableInputManager(
+            osutil, self._transfer_coordinator, bandwidth_limiter
+        )
+
+        if not upload_input_manager.requires_multipart_upload(
+            transfer_future, config
+        ):
+            self._submit_approved_put_object(
+                client,
+                request_executor,
+                transfer_future,
+                upload_input_manager,
+                gate,
+                approve,
+                bucket,
+                key,
+                size,
+                sha256,
+            )
+        else:
+            self._submit_approved_multipart(
+                client,
+                config,
+                osutil,
+                request_executor,
+                transfer_future,
+                upload_input_manager,
+                gate,
+                approve,
+                bucket,
+                key,
+                size,
+                sha256,
+            )
+
+    def _submit_approved_put_object(
+        self,
+        client,
+        request_executor,
+        transfer_future,
+        upload_input_manager,
+        gate,
+        approve,
+        bucket,
+        key,
+        size,
+        sha256,
+    ):
+        # Consult the approve callback on a dedicated approval worker while
+        # this submission thread waits interruptibly.  No request-executor
+        # thread is occupied, so other transfers can still make S3 requests.
+        decision = gate.consult(approve, bucket, key, size, sha256)
+        if decision is None:
+            # Cancelled or failed while the callback was blocking.  Nothing
+            # has been submitted for a PutObject and the coordinator already
+            # carries the terminal exception.  No final task exists, so
+            # announce completion here to unblock future.result().
+            self._transfer_coordinator.announce_done()
+            return
+        if decision.outcome == ApprovalDecision.REJECTED:
+            # No PutObject may be sent.  Raising here lets the submission
+            # task record the UploadRejectedError and announce completion.
+            raise gate.reject_error(decision, bucket, key)
+
+        call_args = transfer_future.meta.call_args
+        put_object_extra_args = self._extra_put_object_args(
+            call_args.extra_args
+        )
+        put_object_tag = self._get_upload_task_tag(
+            upload_input_manager, 'put_object'
+        )
+        self._transfer_coordinator.submit(
+            request_executor,
+            PutObjectTask(
+                transfer_coordinator=self._transfer_coordinator,
+                main_kwargs={
+                    'client': client,
+                    'fileobj': upload_input_manager.get_put_object_body(
+                        transfer_future
+                    ),
+                    'bucket': bucket,
+                    'key': key,
+                    'extra_args': put_object_extra_args,
+                },
+                is_final=True,
+            ),
+            tag=put_object_tag,
+        )
+
+    def _submit_approved_multipart(
+        self,
+        client,
+        config,
+        osutil,
+        request_executor,
+        transfer_future,
+        upload_input_manager,
+        gate,
+        approve,
+        bucket,
+        key,
+        size,
+        sha256,
+    ):
+        call_args = transfer_future.meta.call_args
+
+        # When a user provided checksum is passed, set "ChecksumType" to "FULL_OBJECT"
+        # and "ChecksumAlgorithm" to the related algorithm.
+        for checksum in FULL_OBJECT_CHECKSUM_ARGS:
+            if checksum in call_args.extra_args:
+                call_args.extra_args["ChecksumType"] = "FULL_OBJECT"
+                call_args.extra_args["ChecksumAlgorithm"] = checksum.replace(
+                    "Checksum", ""
+                )
+
+        create_multipart_extra_args = self._extra_create_multipart_args(
+            call_args.extra_args
+        )
+
+        # The guard makes the abort idempotent: an explicit abort on
+        # rejection/cancellation propagates its errors, while the failure
+        # cleanup covers an UploadPart failing after approval and ensures at
+        # most one AbortMultipartUpload is ever made.
+        abort_guard = MultipartAbortGuard(client, bucket, key)
+
+        # CreateMultipartUpload and UploadPart may be sent before approval.
+        create_multipart_future = self._transfer_coordinator.submit(
+            request_executor,
+            CreateMultipartUploadTask(
+                transfer_coordinator=self._transfer_coordinator,
+                main_kwargs={
+                    'client': client,
+                    'bucket': bucket,
+                    'key': key,
+                    'extra_args': create_multipart_extra_args,
+                    'abort_cleanup': abort_guard.failure_cleanup,
+                },
+            ),
+        )
+
+        part_futures = []
+        extra_part_args = self._extra_upload_part_args(call_args.extra_args)
+
+        upload_part_tag = self._get_upload_task_tag(
+            upload_input_manager, 'upload_part'
+        )
+
+        adjuster = ChunksizeAdjuster()
+        chunksize = adjuster.adjust_chunksize(config.multipart_chunksize, size)
+        part_iterator = upload_input_manager.yield_upload_part_bodies(
+            transfer_future, chunksize
+        )
+
+        for part_number, fileobj in part_iterator:
+            part_futures.append(
+                self._transfer_coordinator.submit(
+                    request_executor,
+                    UploadPartTask(
+                        transfer_coordinator=self._transfer_coordinator,
+                        main_kwargs={
+                            'client': client,
+                            'fileobj': fileobj,
+                            'bucket': bucket,
+                            'key': key,
+                            'part_number': part_number,
+                            'extra_args': extra_part_args,
+                        },
+                        pending_main_kwargs={
+                            'upload_id': create_multipart_future
+                        },
+                    ),
+                    tag=upload_part_tag,
+                )
+            )
+
+        # The decision is only meaningful once every submitted part request
+        # has returned.  Waiting here (on the submission thread) does not tie
+        # up a request-executor thread.
+        for part_future in part_futures:
+            try:
+                part_future.result()
+            except Exception:
+                # The part failure is already recorded on the coordinator and
+                # the registered failure cleanup owns the abort.  Do not
+                # consult the callback against a transfer that cannot commit.
+                # No final task is submitted, so announce completion here.
+                self._transfer_coordinator.announce_done()
+                return
+
+        decision = gate.consult(approve, bucket, key, size, sha256)
+        if decision is None:
+            # Cancelled while the callback was blocking.  All parts have
+            # returned; abort the upload so result() waits on the abort.
+            upload_id = create_multipart_future.result()
+            try:
+                abort_guard.abort(upload_id)
+            except Exception as abort_error:
+                # An abort failure replaces the cancellation as the result.
+                self._transfer_coordinator.set_exception(
+                    abort_error, override=True
+                )
+            self._transfer_coordinator.announce_done()
+            return
+
+        if decision.outcome == ApprovalDecision.REJECTED:
+            # Abort before surfacing the rejection.  An abort error
+            # propagates verbatim instead of the UploadRejectedError.
+            upload_id = create_multipart_future.result()
+            abort_guard.abort(upload_id)
+            raise gate.reject_error(decision, bucket, key)
+
+        complete_multipart_extra_args = self._extra_complete_multipart_args(
+            call_args.extra_args
+        )
+        # Only an approved upload reaches the committing CompleteMultipartUpload.
+        self._transfer_coordinator.submit(
+            request_executor,
+            CompleteMultipartUploadTask(
+                transfer_coordinator=self._transfer_coordinator,
+                main_kwargs={
+                    'client': client,
+                    'bucket': bucket,
+                    'key': key,
+                    'extra_args': complete_multipart_extra_args,
+                },
+                pending_main_kwargs={
+                    'upload_id': create_multipart_future,
+                    'parts': part_futures,
+                },
+                is_final=True,
+            ),
+        )
 
     def _submit_upload_request(
         self,
